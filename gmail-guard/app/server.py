@@ -25,6 +25,7 @@ from common.textutil import clip, html_to_text, untrusted
 from common.tokens import load_accounts
 
 from . import attachments as att
+from .draft_html import DraftFormatError, render_alternative
 
 # ================================================================ Konfiguration
 def _int(name, default):
@@ -303,7 +304,7 @@ def _parse_addrs(value, field):
     return addrs
 
 
-def _build_raw(to, subject, body, cc, bcc, in_reply_to=None, references=None):
+def _draft_headers(to, subject, body, cc, bcc, in_reply_to, references):
     all_addrs = _parse_addrs(to, "to") + _parse_addrs(cc, "cc") + _parse_addrs(bcc, "bcc")
     if not _parse_addrs(to, "to"):
         raise ValueError("Mindestens ein Empfänger in 'to' nötig.")
@@ -322,6 +323,21 @@ def _build_raw(to, subject, body, cc, bcc, in_reply_to=None, references=None):
         msg["In-Reply-To"] = in_reply_to
     if references:
         msg["References"] = references
+    return msg
+
+
+def _build_raw(to, subject, body, cc, bcc, in_reply_to=None, references=None, *,
+               html_body=None, require_html=False, sender=None, signature=None):
+    if require_html and html_body is None:
+        raise DraftFormatError("HTML body required.")
+    try:
+        msg = _draft_headers(to, subject, body, cc, bcc, in_reply_to, references)
+    except Exception:
+        if html_body is None:
+            raise
+        raise DraftFormatError("Invalid draft headers, recipients or text length.") from None
+    if html_body is not None:
+        return render_alternative(msg, sender=sender, body=body, html_body=html_body, signature=signature)
     msg.set_content(body or "")
     return base64.urlsafe_b64encode(msg.as_bytes()).decode()
 
