@@ -73,8 +73,9 @@ def test_html_draft_is_multipart_with_exactly_one_signature(S):
     assert "Fahrplan" in html_payload  # clickable link preserved
     assert 'href="https://docs.example.test/route"' in html_payload
     assert msg["From"].addresses[0].addr_spec == "oliver@example.com"
-    # Sender alias asked exactly once, by its connected email address.
+    # Sender alias asked exactly once, by its connected email address, field-masked.
     assert S.FAKE.sig_calls == ["oliver@example.com"]
+    assert S.FAKE.sig_fields == ["signature"]
     # Plain alternative derives visible text and repeats the signature as text.
     assert "Test Person" in plain.get_content()
 

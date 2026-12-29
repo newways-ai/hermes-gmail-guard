@@ -192,7 +192,7 @@ def _sendas_signature(account: str, acc, svc, *, force: bool = False) -> str:
     try:  # Datei-Cache ist Optimierung, kein Muss.
         SIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         fp = SIG_CACHE_DIR / f"sendas-{account}.json"
-        tmp = fp.with_suffix(".tmp")
+        tmp = fp.with_suffix(f".{time.time_ns()}.tmp")  # konkurrenzfähiger Eindeutname
         tmp.write_text(json.dumps({"email": acc.email, "fetched": now, "signature": sig},
                                   ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, fp)
@@ -655,9 +655,11 @@ def create_draft(account: str, to: str, subject: str, body: str, cc: str = "", b
     d = _exec(svc.users().drafts().create(userId="me", body={"message": message}))
     store.add_hermes_draft(account, d["id"])
     _label_draft(svc, d["message"]["id"])
-    detail = f"an {to}: {subject}"[:280]
+    detail = f"an {to}: {subject}"
     if use_html:
-        detail += " [+HTML+Sig]"
+        detail = detail[:280] + " [+HTML+Sig]"
+    else:
+        detail = detail[:300]  # Legacy-Verhalten unverändert (Kappung wie vor e50157a..HEAD)
     store.audit("hermes", "create_draft", account, 1, target=d["id"], detail=detail)
     out = {"status": "ENTWURF_ANGELEGT", "draft_id": d["id"],
            "link": _draft_link(acc, d["message"]["id"]),

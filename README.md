@@ -281,6 +281,13 @@ may reference HTTPS images or use allowed inline presentation styles. It must
 have at least two distinct image sources. Missing, unsafe or duplicate blocks
 fail closed. The guard cannot infer image identity or availability from markup.
 
+Deliberately stricter for drafts: `html_body` fragments reject
+`http`/`https` `<img>` sources on purpose (anti-tracking, fail-closed rather
+than a documented-but-risky allowance); body images ride CID or inline
+`data:image`. Note: the signature file cache (`SIG_CACHE_DIR`) stores the
+original signature as plain JSON inside the private guard-data volume —
+accessible to whoever can read that volume, not encrypted at rest.
+
 ## 🧪 Tests
 
 ```bash
