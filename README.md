@@ -244,13 +244,32 @@ The script finds guard, MetaMCP and the network by itself, attaches **only the g
 - Permanent instead of lasting only until the next deploy: in Coolify set `METAMCP_NETWORK=<network name>` on the guard. The script prints the name at the end. Details: [docs/START-HERE.md](docs/START-HERE.md) → phase 4.
 - ⚠️ Do **not** attach MetaMCP itself to the `coolify` network via "Connect to Predefined Network". In one test the MetaMCP login stopped working afterwards.
 
-## HTML draft formatting (internal, not yet exposed by MCP)
+## HTML draft formatting (exposed via `create_draft`)
 
-`_build_raw` keeps the plain-only format when `html_body` is omitted.
-`require_html=True` rejects a missing HTML part. Passing `html_body` always
-requires valid HTML, a single sender and its original signature. Invalid input
-is rejected, never downgraded. `body` is the plain alternative; pass an empty
-string to derive it with link targets. Supply **unsigned** content in both.
+`create_draft` now accepts optional `html_body` (and `require_html`). Without
+`html_body` the tool behaves exactly as before (plain `text/plain`).
+With `html_body` the server resolves the authenticated profile to exactly one
+sender and fetches the original signature via
+[`users.settings.sendAs.get`](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs/get)
+with `fields=signature` — the single alias bound to the account's token, never
+caller-supplied. The result is a real `text/html` alternative (UTF-8,
+clickable links) plus the original signature appended exactly once; the
+response carries `format: "text/html+Signatur"`.
+
+Existing `gmail.modify` suffices for that read; `gmail.readonly` and
+`gmail.settings.basic` also authorize it, but not draft creation under the
+guard's write policy. No extra access is requested automatically; a token
+without any of these scopes aborts with a clear error.
+
+No silent downgrade: `require_html=True` hard-fails instead of producing a
+plain-text draft, and a missing/ambiguous/empty signature blocks the whole
+draft (nothing is created). The signature is cached profile-bound —
+in-memory (TTL) plus a JSON file under `SIG_CACHE_DIR` (default
+`<tokens dir>/../cache`, inside the guard-data volume) — and invalidated when
+accounts are reloaded (profile switch) or the cached email differs. Cache
+failures degrade to a fresh API read. Audit entries stay content-free
+(recipient, subject, an `[+HTML+Sig]` marker only; environment tunables
+`SIG_MEM_TTL` / `SIG_FILE_TTL`).
 
 The renderer constructs UTF-8 `multipart/alternative` with SMTP line endings
 and Gmail base64url encoding. It accepts a restricted HTML fragment (100,000
@@ -261,15 +280,6 @@ this formatter does not attach files or resolve CIDs. Only the original signatur
 may reference HTTPS images or use allowed inline presentation styles. It must
 have at least two distinct image sources. Missing, unsafe or duplicate blocks
 fail closed. The guard cannot infer image identity or availability from markup.
-
-**Integration pending:** only the server may supply `sender` and `signature`,
-never MCP callers. Resolve the authenticated profile to one sender and fetch
-only [`users.settings.sendAs.get`](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs/get)
-with `fields=signature`. Existing `gmail.modify` suffices; `gmail.readonly`
-and `gmail.settings.basic` also authorize that read, but not draft creation
-under the guard's write policy. Do not request extra access automatically.
-Profile-bound caching under the private guard-data volume and content-free
-audit logging must be in place before exposing the new parameters.
 
 ## 🧪 Tests
 

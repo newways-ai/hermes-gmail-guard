@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import getaddresses
+from pathlib import Path
 from urllib.parse import quote
 
 import uvicorn
@@ -22,7 +23,7 @@ from mcp.server.fastmcp import FastMCP
 
 from common import secrets_store, store
 from common.textutil import clip, html_to_text, untrusted
-from common.tokens import load_accounts
+from common.tokens import SCOPE_MODIFY, SCOPE_READ, load_accounts
 
 from . import attachments as att
 from .draft_html import DraftFormatError, render_alternative
@@ -63,6 +64,11 @@ MAX_ATT_CHARS = _int("MAX_ATTACHMENT_CHARS", 40000)
 MAX_IDS = 500
 MAX_RECIPIENTS = 20
 
+# Signatur-Cache für HTML-Entwürfe (Gedächtnis + Datei im Guard-Volume).
+SIG_MEM_TTL = _int("SIG_MEM_TTL", 600)
+SIG_FILE_TTL = _int("SIG_FILE_TTL", 86400)
+SIG_CACHE_DIR = Path(os.environ.get("SIG_CACHE_DIR", str(Path(TOKENS_DIR).parent / "cache")))
+
 PROTECTED_LABELS = {"INBOX", "TRASH", "SPAM", "SENT", "DRAFT", "CHAT"}
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 ADDR_RE = re.compile(r"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$")
@@ -99,6 +105,7 @@ def _check_paused():
 def _refresh_accounts():
     """Neu verbundene Konten (python -m app.connect) ohne Neustart übernehmen."""
     ACCOUNTS.update(load_accounts(TOKENS_DIR, "GUARD_TOKEN_KEY", "GUARD_ACCOUNTS"))
+    _SIG_MEM.clear()  # Profil-/Tokenwechsel invalidiert gecachte Signaturen.
 
 
 def _svc(account: str, need_modify=False):
@@ -118,6 +125,80 @@ def _exec(req):
         return req.execute(num_retries=2)
     except HttpError as e:
         raise RuntimeError(f"Gmail-Fehler {e.resp.status}: {e.reason}") from None
+
+
+# ---------------------------------------------------------------- sendAs-Signatur (HTML-Entwürfe)
+_SIG_MEM: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _signature_scoped(acc) -> bool:
+    """Google akzeptiert für users.settings.sendAs.get gmail.settings.basic, gmail.readonly
+    oder gmail.modify. Der Guard verbindet Konten mit genau einem dieser Scopes."""
+    return SCOPE_MODIFY in acc.scopes or SCOPE_READ in acc.scopes
+
+
+def _signature_via_api(acc, svc) -> str:
+    """Liest die Signatur genau EINES Alias (des mit dem Token verbundenen) ab.
+    Fehlermeldungen sind inhaltsfrei – keine Signaturteile, keine Rohdaten."""
+    if not _signature_scoped(acc):
+        raise RuntimeError(
+            "Der Token des Kontos hat keinen Scope für users.settings.sendAs "
+            "(nötig: gmail.modify oder gmail.readonly). OAuth-Zustimmung des Besitzers erforderlich.")
+    try:
+        resp = _exec(svc.users().settings().sendAs().get(
+            userId="me", sendAsEmail=acc.email, fields="signature"))
+    except RuntimeError as e:
+        if "403" in str(e):
+            raise RuntimeError(
+                "Gmail lehnt users.settings.sendAs.get ab (Berechtigung fehlt im Token). "
+                "OAuth-Zustimmung des Besitzers erforderlich.") from None
+        if "404" in str(e):
+            raise RuntimeError(
+                "Für die mit dem Token verbundene Absenderadresse existiert kein sendAs-Alias. "
+                "Zuordnung prüfen.") from None
+        raise
+    sig = (resp or {}).get("signature") or ""
+    if not sig.strip():
+        raise RuntimeError(
+            "Die sendAs-Signatur dieses Alias ist leer. Erst im Gmail-Konto eine Signatur hinterlegen.")
+    return sig
+
+
+def _signature_file(account: str, email: str):
+    fp = SIG_CACHE_DIR / f"sendas-{account}.json"
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if data.get("email") != email:  # Profilwechsel -> Inhalt wertlos
+        return None
+    return data
+
+
+def _sendas_signature(account: str, acc, svc, *, force: bool = False) -> str:
+    """Liefert die Original-HTML-Signatur des Absenders: Gedächtnis-Cache -> Datei-Cache -> API."""
+    key = (account, acc.email)
+    now = time.time()
+    hit = _SIG_MEM.get(key)
+    if hit and not force and now - hit[0] < SIG_MEM_TTL:
+        return hit[1]
+    if not force:
+        cached = _signature_file(account, acc.email)
+        if cached and now - cached.get("fetched", 0) < SIG_FILE_TTL and cached.get("signature"):
+            _SIG_MEM[key] = (now, cached["signature"])
+            return cached["signature"]
+    sig = _signature_via_api(acc, svc)
+    _SIG_MEM[key] = (now, sig)
+    try:  # Datei-Cache ist Optimierung, kein Muss.
+        SIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fp = SIG_CACHE_DIR / f"sendas-{account}.json"
+        tmp = fp.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"email": acc.email, "fetched": now, "signature": sig},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, fp)
+    except OSError:
+        pass
+    return sig
 
 
 def _ids(message_ids):
@@ -540,10 +621,13 @@ def execute_bulk_job(job_id: int) -> dict:
 
 # ================================================================ Werkzeuge: ENTWÜRFE
 def create_draft(account: str, to: str, subject: str, body: str, cc: str = "", bcc: str = "",
-                 reply_to_message_id: str = "") -> dict:
+                 reply_to_message_id: str = "", html_body: str = "", require_html: bool = False) -> dict:
     """Legt einen ENTWURF an (wird NICHT gesendet). Für Antworten reply_to_message_id setzen,
     dann landet der Entwurf im selben Gesprächsverlauf. Liefert einen Gmail-Link zum Entwurf mit, den du dem
-    Besitzer schicken kannst. Mit Freigabe-Bot danach request_approval aufrufen, sonst sendet der Besitzer selbst."""
+    Besitzer schicken kannst. Mit Freigabe-Bot danach request_approval aufrufen, sonst sendet der Besitzer selbst.
+    Optional html_body: speichert den Entwurf als echtes text/html (multipart/alternative, UTF-8, klickbare Links)
+    und hängt automatisch GENAU EINMAL die Original-HTML-Signatur des Kontos an. Kein stiller Klartext-Rückfall:
+    bei require_html=True wird hart abgebrochen, statt eine Klartext-Ersatzfassung zu erzeugen."""
     svc, acc = _svc(account, need_modify=True)
     thread_id = in_reply_to = references = None
     if reply_to_message_id:
@@ -558,16 +642,30 @@ def create_draft(account: str, to: str, subject: str, body: str, cc: str = "", b
         if not subject:
             s = h.get("subject", "")
             subject = s if s.lower().startswith("re:") else f"Re: {s}"
-    raw = _build_raw(to, subject, body, cc, bcc, in_reply_to, references)
-    message = {"raw": raw} | ({"threadId": thread_id} if thread_id else {})
+    use_html = bool(html_body and html_body.strip())
+    if require_html and not use_html:
+        raise ValueError("require_html gesetzt, aber html_body fehlt oder ist leer.")
+    signature = _sendas_signature(account, acc, svc) if use_html else None
+    raw = _build_raw(to, subject, body, cc, bcc, in_reply_to, references,
+                     html_body=html_body if use_html else None, require_html=require_html,
+                     sender=acc.email, signature=signature)
+    message = {"raw": raw}
+    if thread_id:
+        message["threadId"] = thread_id
     d = _exec(svc.users().drafts().create(userId="me", body={"message": message}))
     store.add_hermes_draft(account, d["id"])
     _label_draft(svc, d["message"]["id"])
-    store.audit("hermes", "create_draft", account, 1, target=d["id"], detail=f"an {to}: {subject}"[:300])
-    return {"status": "ENTWURF_ANGELEGT", "draft_id": d["id"],
-            "link": _draft_link(acc, d["message"]["id"]),
-            "hinweis": "NICHT gesendet. " + ("Mit request_approval die Freigabe des Besitzers anfragen."
-                                              if APPROVAL_BOT else "Schick dem Besitzer den link; er sendet selbst in Gmail.")}
+    detail = f"an {to}: {subject}"[:280]
+    if use_html:
+        detail += " [+HTML+Sig]"
+    store.audit("hermes", "create_draft", account, 1, target=d["id"], detail=detail)
+    out = {"status": "ENTWURF_ANGELEGT", "draft_id": d["id"],
+           "link": _draft_link(acc, d["message"]["id"]),
+           "hinweis": "NICHT gesendet. " + ("Mit request_approval die Freigabe des Besitzers anfragen."
+                                             if APPROVAL_BOT else "Schick dem Besitzer den link; er sendet selbst in Gmail.")}
+    if use_html:
+        out["format"] = "text/html+Signatur"
+    return out
 
 
 def update_draft(account: str, draft_id: str, to: str, subject: str, body: str,
