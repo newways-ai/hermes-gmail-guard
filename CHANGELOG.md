@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **HTML draft formatter (internal):** optional `html_body` and `require_html` in the MIME builder, validated original signature, UTF-8 alternatives and offline mutation tests. Not yet enabled in the MCP tool.
+
 - **Easy start / Einfacher Start:** `scripts/setup.py` assistant (asks questions, generates keys, connects Gmail, writes env files); new beginner guide `docs/START-HERE(.de).md` with a local-vs-server decision. / Setup-Assistent und neue Einsteiger-Anleitung mit Entscheidung lokal oder Server.
 - **Netzwerk-Workaround / network workaround:** `scripts/connect-metamcp.sh` attaches the guard to MetaMCP's Docker network (auto-detects containers, tests the line); the guard also joins it permanently via `METAMCP_NETWORK`. / Skript hängt den Guard ins MetaMCP-Netz.
 - **Hermes-Prompt / Hermes prompt:** `hermes/hermes-prompt(.de).md` (only this MCP, no sending, all 16 tools), also embedded in the README.

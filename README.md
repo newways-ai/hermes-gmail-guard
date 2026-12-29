@@ -244,6 +244,33 @@ The script finds guard, MetaMCP and the network by itself, attaches **only the g
 - Permanent instead of lasting only until the next deploy: in Coolify set `METAMCP_NETWORK=<network name>` on the guard. The script prints the name at the end. Details: [docs/START-HERE.md](docs/START-HERE.md) → phase 4.
 - ⚠️ Do **not** attach MetaMCP itself to the `coolify` network via "Connect to Predefined Network". In one test the MetaMCP login stopped working afterwards.
 
+## HTML draft formatting (internal, not yet exposed by MCP)
+
+`_build_raw` keeps the plain-only format when `html_body` is omitted.
+`require_html=True` rejects a missing HTML part. Passing `html_body` always
+requires valid HTML, a single sender and its original signature. Invalid input
+is rejected, never downgraded. `body` is the plain alternative; pass an empty
+string to derive it with link targets. Supply **unsigned** content in both.
+
+The renderer constructs UTF-8 `multipart/alternative` with SMTP line endings
+and Gmail base64url encoding. It accepts a restricted HTML fragment (100,000
+UTF-8 bytes per fragment, 50,000 characters for the plain body). No caller
+styles, events, scripts, remote images or relative links. Links must use HTTP,
+HTTPS, mailto or tel. Images may use CID references or base64 PNG, GIF or JPEG;
+this formatter does not attach files or resolve CIDs. Only the original signature
+may reference HTTPS images or use allowed inline presentation styles. It must
+have at least two distinct image sources. Missing, unsafe or duplicate blocks
+fail closed. The guard cannot infer image identity or availability from markup.
+
+**Integration pending:** only the server may supply `sender` and `signature`,
+never MCP callers. Resolve the authenticated profile to one sender and fetch
+only [`users.settings.sendAs.get`](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs/get)
+with `fields=signature`. Existing `gmail.modify` suffices; `gmail.readonly`
+and `gmail.settings.basic` also authorize that read, but not draft creation
+under the guard's write policy. Do not request extra access automatically.
+Profile-bound caching under the private guard-data volume and content-free
+audit logging must be in place before exposing the new parameters.
+
 ## 🧪 Tests
 
 ```bash
@@ -251,7 +278,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-39 tests against a simulated Gmail — no account needed. They verify the promises
+Offline formatting tests and a simulated Gmail client need no account. They verify the promises
 above: no send tool, bulk brake incl. salami tactics, protected labels, fingerprint
 check, stranger clicks, double clicks, kill switch.
 
